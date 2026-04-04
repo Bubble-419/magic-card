@@ -36,6 +36,8 @@
 │   ├── game_engine.py     # 核心算法：基于距离和角度判定卡牌连接状态
 │   └── config.json        # 配置文件：ArUco ID / RFID UID 到卡牌名称的映射表
 │
+├── tools/                 # 【开发工具箱】<-- 新增！专门放生成器、测试脚本等
+│   └── generate_markers.py# 用于生成 ArUco 码
 └── assets/                # 【静态资源】
     └── markers/           # 生成的 ArUco 标签图片
 ```
@@ -53,5 +55,5 @@
 
 ## 6. 当前阶段任务 (Current Immediate Task)
 Task: 
-- 按照项目解耦架构生成对应的空文件。
-- 编写 modules/cv_tracker.py，要求能够实时打开摄像头，识别画面中的 DICT_4X4_50 标签，并在画面上框出标签、标出中心坐标点。
+- 按照项目解耦架构生成新增的tools文件夹和generate_markers.py文件。
+- 编写 generate_markers.py，要求能够按照指定的规则生成ArUco码，当前先生成5张，生成的图片存放在指定文件夹。

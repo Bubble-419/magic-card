@@ -1,0 +1,12 @@
+{
+    "00": {
+      "name": "灯",
+      "name-en": "Light",
+      "type": "item"
+    },
+    "01": {
+      "name": "亮度",
+      "name-en": "Brightness",
+      "type": "property"
+    }
+  }

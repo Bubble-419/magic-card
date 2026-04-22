@@ -1,0 +1,209 @@
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+
+@dataclass
+class RFIDEvent:
+    kind: str  # "status" | "tag" | "error"
+    timestamp: float
+    raw: str
+    tag: Optional[Dict[str, Any]] = None
+    source: Optional[Tuple[str, int]] = None
+
+
+class RFIDReader:
+    def __init__(
+        self,
+        server_ip: str,
+        server_port: int = 11001,
+        listen_port: int = 11000,
+        recv_timeout_s: float = 0.05,
+        stale_after_s: float = 1.5,
+    ) -> None:
+        self.server_addr = (server_ip, server_port)
+        self.listen_port = listen_port
+        self.recv_timeout_s = recv_timeout_s
+        self.stale_after_s = stale_after_s
+
+        self._sock: Optional[socket.socket] = None
+        self._running = False
+        self._recv_thread: Optional[threading.Thread] = None
+
+        self._events: Deque[RFIDEvent] = deque()
+        self._events_lock = threading.Lock()
+
+        self._latest_tags: Dict[str, Dict[str, Any]] = {}
+        self._tags_lock = threading.Lock()
+
+    def start(self) -> None:
+        """初始化 socket、启动接收循环（线程或协程）。"""
+        if self._running:
+            return
+
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(self.recv_timeout_s)
+            sock.bind(("0.0.0.0", self.listen_port))
+            self._sock = sock
+        except OSError as exc:
+            raise RuntimeError(
+                f"[RFID] Failed to init UDP socket on :{self.listen_port}: {exc}"
+            ) from exc
+
+        self._running = True
+        self._recv_thread = threading.Thread(
+            target=self._recv_loop,
+            name="RFIDReader-RecvLoop",
+            daemon=True,
+        )
+        self._recv_thread.start()
+
+        # 启动时重试发送 StartReading，兼容网络抖动和服务端慢启动
+        self._send_with_retry("StartReading", retries=3, retry_interval_s=0.2)
+
+    def stop(self, send_stop: bool = True) -> None:
+        """停止接收循环并释放资源；可选发送 StopReading。"""
+        if not self._running:
+            return
+
+        if send_stop:
+            try:
+                self.stop_reading()
+            except Exception:
+                pass
+
+        self._running = False
+
+        if self._recv_thread is not None:
+            self._recv_thread.join(timeout=0.5)
+            self._recv_thread = None
+
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+
+    def send_command(self, command: str) -> None:
+        """发送原始命令到 RFID Server（ASCII）。"""
+        if self._sock is None:
+            raise RuntimeError("[RFID] socket is not started, call start() first")
+
+        payload = command.encode("ascii", errors="ignore")
+        self._sock.sendto(payload, self.server_addr)
+        print(f"[RFID] CMD -> {command}")
+
+    def start_reading(self) -> None:
+        """发送 StartReading。"""
+        self.send_command("StartReading")
+
+    def stop_reading(self) -> None:
+        """发送 StopReading。"""
+        self.send_command("StopReading")
+
+    def poll_events(self, max_items: int = 50) -> List[RFIDEvent]:
+        """非阻塞取出累计事件，供 main.py 每帧消费。"""
+        if max_items <= 0:
+            return []
+
+        out: List[RFIDEvent] = []
+        with self._events_lock:
+            for _ in range(min(max_items, len(self._events))):
+                out.append(self._events.popleft())
+        return out
+
+    def get_latest_tag_state(self) -> Dict[str, Dict[str, Any]]:
+        """返回按 EpcName 聚合的最近有效标签状态（含 last_seen 时间戳）。"""
+        with self._tags_lock:
+            return {epc: data.copy() for epc, data in self._latest_tags.items()}
+
+    def is_tag_stale(self, epc: str, now: Optional[float] = None) -> bool:
+        """判断标签是否超时失效。"""
+        check_time = time.time() if now is None else now
+        with self._tags_lock:
+            tag = self._latest_tags.get(epc)
+            if tag is None:
+                return True
+            last_seen = float(tag.get("last_seen", 0.0))
+        return (check_time - last_seen) > self.stale_after_s
+
+    def _send_with_retry(
+        self, command: str, retries: int = 3, retry_interval_s: float = 0.2
+    ) -> None:
+        for attempt in range(1, retries + 1):
+            try:
+                self.send_command(command)
+                return
+            except Exception as exc:
+                msg = f"[RFID] send '{command}' failed ({attempt}/{retries}): {exc}"
+                print(msg)
+                self._push_event(RFIDEvent(kind="error", timestamp=time.time(), raw=msg))
+                if attempt < retries:
+                    time.sleep(retry_interval_s)
+
+    def _recv_loop(self) -> None:
+        while self._running and self._sock is not None:
+            try:
+                data, addr = self._sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if not self._running:
+                    break
+                msg = f"[RFID] UDP receive error: {exc}"
+                print(msg)
+                self._push_event(RFIDEvent(kind="error", timestamp=time.time(), raw=msg))
+                continue
+
+            raw = data.decode("utf-8", errors="replace").strip()
+            if not raw:
+                continue
+
+            self._handle_packet(raw, addr)
+
+    def _handle_packet(self, raw: str, source: Tuple[str, int]) -> None:
+        now = time.time()
+        parsed_json = self._try_parse_json(raw)
+
+        if isinstance(parsed_json, dict) and parsed_json.get("EpcName"):
+            epc = str(parsed_json["EpcName"])
+            tag_state = dict(parsed_json)
+            tag_state["last_seen"] = now
+
+            with self._tags_lock:
+                self._latest_tags[epc] = tag_state
+
+            print(f"[RFID] TAG <- {raw}")
+            self._push_event(
+                RFIDEvent(
+                    kind="tag",
+                    timestamp=now,
+                    raw=raw,
+                    tag=tag_state,
+                    source=source,
+                )
+            )
+            return
+
+        # 非标签消息统一作为状态文本，保留原始内容便于调试
+        print(f"[RFID] STATUS <- {raw}")
+        self._push_event(
+            RFIDEvent(kind="status", timestamp=now, raw=raw, tag=None, source=source)
+        )
+
+    def _try_parse_json(self, raw: str) -> Optional[Any]:
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+
+    def _push_event(self, event: RFIDEvent) -> None:
+        with self._events_lock:
+            self._events.append(event)

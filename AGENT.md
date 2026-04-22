@@ -145,7 +145,6 @@ class RFIDReader:
         """判断标签是否超时失效。"""
 ```
 
-<!-- ## 6. 当前阶段任务 (Current Immediate Task)
+## 8. 当前阶段任务 (Current Immediate Task)
 Task: 
-- 按照项目解耦架构生成新增的tools文件夹和generate_markers.py文件。
-- 编写 generate_markers.py，要求能够按照指定的规则生成ArUco码，当前先生成5张，生成的图片存放在指定文件夹。 -->
+- 按照规则编写 rfid_reader.py，要求能够按照指定的规则和外部的RFID Server进行UDP通信。

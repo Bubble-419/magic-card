@@ -2,11 +2,15 @@
     "0": {
       "name": "灯",
       "name-en": "Light",
-      "type": "item"
+      "type": "item",
+      "ArUco_ID": 0,
+      "RFID_EPC": ""
     },
     "1": {
       "name": "亮度",
       "name-en": "Brightness",
-      "type": "property"
+      "type": "property",
+      "ArUco_ID": 1,
+      "RFID_EPC": ""
     }
   }

@@ -145,6 +145,6 @@ class RFIDReader:
         """判断标签是否超时失效。"""
 ```
 
-## 8. 当前阶段任务 (Current Immediate Task)
+<!-- ## 8. 当前阶段任务 (Current Immediate Task)
 Task: 
-- 按照规则编写 rfid_reader.py，要求能够按照指定的规则和外部的RFID Server进行UDP通信。
+- 按照规则编写 rfid_reader.py，要求能够按照指定的规则和外部的RFID Server进行UDP通信。 -->

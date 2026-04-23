@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import threading
 import time
@@ -26,11 +27,15 @@ class RFIDReader:
         listen_port: int = 11000,
         recv_timeout_s: float = 0.05,
         stale_after_s: float = 1.5,
+        diagnostic_mode: bool = False,
+        diagnostic_interval_s: float = 2.0,
     ) -> None:
         self.server_addr = (server_ip, server_port)
         self.listen_port = listen_port
         self.recv_timeout_s = recv_timeout_s
         self.stale_after_s = stale_after_s
+        self.diagnostic_mode = diagnostic_mode
+        self.diagnostic_interval_s = diagnostic_interval_s
 
         self._sock: Optional[socket.socket] = None
         self._running = False
@@ -41,6 +46,9 @@ class RFIDReader:
 
         self._latest_tags: Dict[str, Dict[str, Any]] = {}
         self._tags_lock = threading.Lock()
+        self._received_packets = 0
+        self._last_recv_ts = 0.0
+        self._last_diag_ts = 0.0
 
     def start(self) -> None:
         """初始化 socket、启动接收循环（线程或协程）。"""
@@ -65,8 +73,12 @@ class RFIDReader:
         )
         self._recv_thread.start()
 
-        # 启动时重试发送 StartReading，兼容网络抖动和服务端慢启动
-        self._send_with_retry("StartReading", retries=3, retry_interval_s=0.2)
+        if self.diagnostic_mode:
+            bound = self._sock.getsockname() if self._sock is not None else ("?", "?")
+            print(f"[RFID][Diag] UDP listen bound on {bound}, target={self.server_addr}")
+
+        # 启动时尝试多种命令格式，兼容不同服务端协议实现
+        self._bootstrap_start_reading()
 
     def stop(self, send_stop: bool = True) -> None:
         """停止接收循环并释放资源；可选发送 StopReading。"""
@@ -98,7 +110,12 @@ class RFIDReader:
 
         payload = command.encode("ascii", errors="ignore")
         self._sock.sendto(payload, self.server_addr)
-        print(f"[RFID] CMD -> {command}")
+        if self.diagnostic_mode:
+            print(
+                f"[RFID] CMD -> {repr(command)} bytes={len(payload)} via {self._sock.getsockname()}"
+            )
+        else:
+            print(f"[RFID] CMD -> {command}")
 
     def start_reading(self) -> None:
         """发送 StartReading。"""
@@ -153,6 +170,7 @@ class RFIDReader:
             try:
                 data, addr = self._sock.recvfrom(4096)
             except socket.timeout:
+                self._emit_no_data_diagnostic()
                 continue
             except OSError as exc:
                 if not self._running:
@@ -166,6 +184,8 @@ class RFIDReader:
             if not raw:
                 continue
 
+            self._received_packets += 1
+            self._last_recv_ts = time.time()
             self._handle_packet(raw, addr)
 
     def _handle_packet(self, raw: str, source: Tuple[str, int]) -> None:
@@ -192,6 +212,25 @@ class RFIDReader:
             )
             return
 
+        # 兼容部分 RFID Server 的纯文本标签格式（非 JSON）
+        text_tag = self._try_parse_text_tag(raw)
+        if text_tag is not None:
+            epc = text_tag["EpcName"]
+            text_tag["last_seen"] = now
+            with self._tags_lock:
+                self._latest_tags[epc] = text_tag
+            print(f"[RFID] TAG <- {raw}")
+            self._push_event(
+                RFIDEvent(
+                    kind="tag",
+                    timestamp=now,
+                    raw=raw,
+                    tag=text_tag,
+                    source=source,
+                )
+            )
+            return
+
         # 非标签消息统一作为状态文本，保留原始内容便于调试
         print(f"[RFID] STATUS <- {raw}")
         self._push_event(
@@ -204,6 +243,83 @@ class RFIDReader:
         except json.JSONDecodeError:
             return None
 
+    def _try_parse_text_tag(self, raw: str) -> Optional[Dict[str, Any]]:
+        text = raw.strip()
+        if not text:
+            return None
+
+        # 常见状态消息关键字，直接排除，避免误识别
+        lower_text = text.lower()
+        status_keywords = [
+            "startreading",
+            "stopreading",
+            "reading started",
+            "reading stopped",
+            "connecting",
+            "connected",
+            "disconnected",
+            "true",
+            "false",
+        ]
+        if any(keyword in lower_text for keyword in status_keywords):
+            return None
+
+        # 示例兼容：
+        # 1) "Tag Read: 1020"
+        # 2) "1020 tag sended to 127.0.0.1:11000"
+        # 3) "EPC:0008"
+        m = re.search(r"(?:tag\s*read|epc)\s*[:=]\s*([0-9A-Fa-f]{4,32})", text, re.I)
+        if m:
+            epc = m.group(1).upper()
+            return {"EpcName": epc, "raw_text": text}
+
+        m = re.search(r"\b([0-9A-Fa-f]{4,32})\b\s*tag\b", text, re.I)
+        if m:
+            epc = m.group(1).upper()
+            return {"EpcName": epc, "raw_text": text}
+
+        # 如果整个 payload 仅是 EPC 值，也视为标签
+        if re.fullmatch(r"[0-9A-Fa-f]{4,32}", text):
+            return {"EpcName": text.upper(), "raw_text": text}
+
+        return None
+
     def _push_event(self, event: RFIDEvent) -> None:
         with self._events_lock:
             self._events.append(event)
+
+    def get_diagnostics(self) -> Dict[str, Any]:
+        now = time.time()
+        age = None
+        if self._last_recv_ts > 0:
+            age = now - self._last_recv_ts
+        return {
+            "running": self._running,
+            "listen_port": self.listen_port,
+            "server_addr": self.server_addr,
+            "received_packets": self._received_packets,
+            "last_recv_age_s": age,
+        }
+
+    def _bootstrap_start_reading(self) -> None:
+        variants = ["StartReading", "StartReading\n", "StartReading\r\n"]
+        for cmd in variants:
+            self._send_with_retry(cmd, retries=1, retry_interval_s=0.05)
+            time.sleep(0.05)
+
+    def _emit_no_data_diagnostic(self) -> None:
+        if not self.diagnostic_mode:
+            return
+        now = time.time()
+        if now - self._last_diag_ts < self.diagnostic_interval_s:
+            return
+        self._last_diag_ts = now
+        if self._last_recv_ts == 0.0:
+            print(
+                f"[RFID][Diag] no UDP packet yet. listen=:{self.listen_port}, target={self.server_addr}"
+            )
+        else:
+            age = now - self._last_recv_ts
+            print(
+                f"[RFID][Diag] no new packet for {age:.2f}s. received_packets={self._received_packets}"
+            )
